@@ -16,10 +16,13 @@ over the top. Reinstalling over the top keeps your data; **deleting the app dele
 ## Updates (no reinstalling)
 
 Every push to `main` that changes `www/` is published by GitHub Actions to the `updates` branch as a zip,
-plus `version.json` with its version (`1.xx.xx`, going up by one with each change to `www/`), date and SHA-256 checksum.
+plus `version.json` with its version, date and SHA-256 checksum.
 When you open myGym with internet (or come back to it after an hour), it checks `version.json`. Any newer version downloads
 in the background, and the updater verifies the checksum before unpacking it. The new version installs the next time you close or switch away from the app.
 With no internet it runs the last version it downloaded. If a new version fails to start, the app rolls back by itself.
+
+Versions work like Minecraft's, `1.feature.fix`: for a new feature, raise `www/version.txt` (`1.0` → `1.1`) in the same commit and the last
+number restarts at 0. Any other change to `www/` raises the last number by itself.
 
 **Settings → App** shows the version you're running, where it's running from (the installed app or a downloaded update)
 and when it last checked. It has **Check for updates** and, once an update is downloaded, **Restart now**.

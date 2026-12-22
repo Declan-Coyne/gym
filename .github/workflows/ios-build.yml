@@ -17,7 +17,7 @@ jobs:
           fetch-depth: 0
       - name: Stamp version (same scheme as publish-update.yml)
         run: |
-          N=$(git rev-list --count HEAD -- www); V=$(printf '1.%02d.%02d' $((N / 100)) $((N % 100)))
+          V=$(tr -d '[:space:]' < www/version.txt).$(git rev-list --count "$(git log -1 --format=%H -- www/version.txt)..HEAD" -- www)
           echo "{\"version\":\"$V\",\"date\":\"$(git log -1 --format=%cI -- www)\"}" | tee www/build.json
       - uses: actions/setup-node@v4
         with:
