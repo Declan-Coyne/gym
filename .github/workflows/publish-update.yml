@@ -14,12 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # for the date of the last app change
+          fetch-depth: 0 # the version and date come from the history of www/
       - name: Zip app and push to the updates branch
         run: |
           set -e
-          # version = hash of the www/ folder, so the .ipa build and this update agree on the version of identical files
-          V=$(git rev-parse --short HEAD:www)
+          # version = 1.xx.xx, counting the commits that changed www/ (ios-build.yml does the same, so both agree)
+          # keep it at 1.0 or above: the updater can refuse versions below the native app's (1.0)
+          # shortcut: rewriting pushed www/ history could reuse a number, so never force-push main
+          N=$(git rev-list --count HEAD -- www); V=$(printf '1.%02d.%02d' $((N / 100)) $((N % 100)))
           D=$(git log -1 --format=%cI -- www)
           echo "{\"version\":\"$V\",\"date\":\"$D\"}" > www/build.json
           mkdir out

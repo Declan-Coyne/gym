@@ -1033,7 +1033,7 @@ function photoCompare(photos) {
   const days = Math.round((asDate(b.date) - asDate(a.date)) / 864e5);
   const side = (p, i) => {
     const w = weightOn(p.date);
-    return `<figure><select style="margin-bottom:6px;padding:7px 9px;font-size:13px" onchange="photoPick[${i}]=this.value; render()">
+    return `<figure><select style="margin-bottom:6px;padding:7px 9px" onchange="photoPick[${i}]=this.value; render()">
       ${photos.map(x => `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${fmtDate(x.date)}</option>`).join('')}</select>
       <img src="${fileUrl(p)}" alt=""><figcaption>${w ? `${w.value} ${esc(w.unit || 'kg')}` : ''}</figcaption></figure>`;
   };

@@ -28,7 +28,7 @@
   }
 }
 
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: manipulation; } /* scroll and tap, no double-tap zoom */
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--text); transition: background .25s, color .25s;
   font: 16px/1.5 Inter, system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased;

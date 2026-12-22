@@ -16,7 +16,7 @@ over the top. Reinstalling over the top keeps your data; **deleting the app dele
 ## Updates (no reinstalling)
 
 Every push to `main` that changes `www/` is published by GitHub Actions to the `updates` branch as a zip,
-plus `version.json` with its version (hash of `www/`), date and SHA-256 checksum.
+plus `version.json` with its version (`1.xx.xx`, going up by one with each change to `www/`), date and SHA-256 checksum.
 When you open myGym with internet (or come back to it after an hour), it checks `version.json`. Any newer version downloads
 in the background, and the updater verifies the checksum before unpacking it. The new version installs the next time you close or switch away from the app.
 With no internet it runs the last version it downloaded. If a new version fails to start, the app rolls back by itself.
