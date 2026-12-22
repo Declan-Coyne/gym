@@ -1508,6 +1508,7 @@ function render() {
   keepAwake(name === 'live');
   tick();
 }
+document.addEventListener('dblclick', e => e.preventDefault()); // backup for the viewport tag: no double-tap zoom on iOS
 // ---------- in-app updates (iPhone app only) ----------
 // GitHub Actions publishes www/ as a zip on the 'updates' branch, with its SHA-256 checksum and version, after every
 // change. On launch (and when the app comes back to the foreground) we check that file, download a newer zip in the
