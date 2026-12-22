@@ -56,7 +56,8 @@ Bottom bar: **Home · Workouts · ＋ (quick actions) · Stats · More**. Theme:
 - **Insights**: calendar, workouts per week, quietest gym times, sets per muscle, neglected muscles.
 - **Goals**: plain goals, or ones tracked from body weight, an exercise's heaviest set / estimated 1RM, or a number you log.
   Progress bar with a marker for where you'd be by now, a status (on track / behind / off track / target reached), weekly check-ins
-  with a rating and notes, and a "check-in due" reminder badge. The AI planner sees status and recent check-in notes.
+  with a rating and notes, and a "check-in due" reminder badge. A chart of your progress against the plan and where your pace leads,
+  plus what it takes per week to hit the target date (next weight to lift, or rough daily calories for body weight). The AI planner sees status and recent check-in notes.
 - **AI plan**: built from time available, target muscles, recent workouts, goals and the gym's equipment.
 
 ## Layout

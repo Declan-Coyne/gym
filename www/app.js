@@ -1216,13 +1216,116 @@ function goalProgressBar(g, st = goalStatus(g)) {
   return `<div class="goal-bar"><i style="width:${st.progress * 100}%"></i>${st.expected != null && !g.done ? `<b style="left:${st.expected * 100}%" title="Where you should be by now"></b>` : ''}</div>
     <div class="spread muted small"><span>${fmtGoalNum(g.start, g)}</span><span><b style="color:var(--text)">${fmtGoalNum(st.cur, g)}</b> · ${Math.round(st.progress * 100)}%</span><span>${fmtGoalNum(g.target, g)}</span></div>`;
 }
+// ---------- goal pace & chart ----------
+const DAY = 864e5;
+const goalDaysLeft = g => (g.targetDate ? Math.round((asDate(g.targetDate) - asDate(today())) / DAY) : null);
+const goalMeasured = g => !!g.track && g.track !== 'none' && g.target !== '' && g.target != null && num(g.target) !== num(g.start);
+function slopePerDay(pts) { // least squares over [{t: ms, y}]; null until there is a week of data to judge by
+  if (pts.length < 2 || pts.at(-1).t - pts[0].t < 7 * DAY) return null;
+  const mt = pts.reduce((s, p) => s + p.t, 0) / pts.length, my = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+  return pts.reduce((s, p) => s + (p.t - mt) * (p.y - my), 0) / pts.reduce((s, p) => s + (p.t - mt) ** 2, 0) * DAY;
+}
+console.assert(Math.abs(slopePerDay([0, 7, 14].map(d => ({ t: d * DAY, y: 80 + d / 7 }))) * 7 - 1) < 1e-9 && slopePerDay([{ t: 0, y: 1 }, { t: DAY, y: 2 }]) === null, 'slopePerDay');
+function goalPoints(g) { // starting value, then everything logged, as [{t, y}]
+  const pts = goalSeries(g).map(p => ({ t: asDate(p.x).getTime(), y: p.y }));
+  const t0 = asDate(today() < goalSince(g) || !g.createdAt ? today() : goalSince(g)).getTime();
+  return [{ t: Math.min(t0, pts[0]?.t ?? t0), y: num(g.start) }, ...pts];
+}
+function goalPace(g, st = goalStatus(g)) { // rates are per day, signed, in g.unit
+  const cur = st.cur ?? num(g.start), target = num(g.target), dir = Math.sign(target - num(g.start)), days = goalDaysLeft(g);
+  let pts = goalPoints(g);
+  if (g.track === 'exercise') { let best = pts[0].y; pts = pts.map(p => ({ t: p.t, y: best = dir > 0 ? Math.max(best, p.y) : p.y })); } // light days aren't lost strength
+  const recent = pts.filter(p => p.t >= asDate(today()) - 42 * DAY); // the last 6 weeks say more than the whole history
+  const pace = slopePerDay(recent) ?? slopePerDay(pts);
+  const left = (target - cur) * dir > 0 ? target - cur : 0;
+  const etaDays = left && pace * dir > 0 ? Math.ceil(left / pace) : null;
+  return { cur, target, dir, days, pace, left, etaDays, need: left && days > 0 ? left / days : null,
+    projected: pace != null && days > 0 ? cur + pace * days : null };
+}
+const fmtRate = (v, g) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${+Math.abs(v).toFixed(Math.abs(v) < 1 ? 2 : 1)}${g.unit ? ' ' + esc(g.unit) : ''}`;
+const inDays = n => addDays(new Date(), n).toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(n > 300 ? { year: 'numeric' } : {}) });
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+function goalNeeds(g, st) {
+  const p = goalPace(g, st), { cur, target, days, need, pace, left } = p;
+  if (g.done || !left) return '';
+  const short = days != null && days < 7; // a weekly rate makes no sense in the last week
+  const tile = (v, l) => `<div><b>${v}</b><span>${l}</span></div>`;
+  const tips = [];
+  if (days == null) tips.push('Add a target date (Edit goal, below) to see what you need each week.');
+  else if (days < 0) tips.push('The target date has passed. Set a new one under Edit goal to get a fresh plan.');
+  else if (days === 0) tips.push(`Today is the day: ${fmtRate(left, g)} to go.`);
+  if (pace == null) tips.push('Your pace shows up once there is about a week of logged progress.');
+  else if (p.etaDays == null) tips.push('Lately you are holding steady or moving away from the target.');
+  else if (p.etaDays > 1095) tips.push('At your pace this would take more than 3 years.');
+  else if (days > 0 && p.etaDays <= days) tips.push(`At your pace you get there around <b>${inDays(p.etaDays)}</b>, in time.`);
+  else tips.push(`At your pace you get there around <b>${inDays(p.etaDays)}</b>${days > 0 ? `, ${plural(p.etaDays - days, 'day')} late. By the target date you'd be at about <b>${fmtGoalNum(p.projected, g)}</b>` : ''}.`);
+
+  if (need && g.track === 'bodyweight') {
+    const maxDay = cur * 0.01 / 7; // about 1% of body weight a week
+    if (Math.abs(need) > maxDay) tips.push(`That is more than 1% of your body weight a week, which is too fast to be sensible. <b>${inDays(Math.ceil(Math.abs(left) / maxDay))}</b> or later is a better target date.`);
+    else tips.push(`That is roughly <b>${Math.round(Math.abs(need) * (g.unit === 'lb' ? 3500 : 7700) / 10) * 10} kcal a day</b> ${need < 0 ? 'below' : 'above'} what you burn. It's an estimate, so go by the scale.`);
+  }
+  if (need && g.track === 'exercise' && p.dir > 0) {
+    const step = g.unit === 'lb' ? 5 : 2.5, up = v => Math.ceil(v / step - 1e-9) * step;
+    const next = Math.min(target, Math.max((Math.floor(cur / step + 1e-9) + 1) * step, up(cur + need * Math.min(7, days))));
+    const by = inDays(Math.min(days, Math.ceil((next - cur) / need)));
+    tips.push(g.metric === 'e1rm'
+      ? `Next step: about <b>${fmtGoalNum(up(next / (1 + 5 / 30)), g)} × 5 reps</b> by <b>${by}</b> (an estimated max of ${fmtGoalNum(next, g)}).`
+      : `Next step: a set at <b>${fmtGoalNum(next, g)}</b> by <b>${by}</b>.`);
+  }
+  if (need && g.track === 'manual' && days > 7) tips.push(`Aim for about <b>${fmtGoalNum(cur + need * 7, g)}</b> a week from now.`);
+  return `<h2>What it takes</h2><div class="card"><div class="need-tiles">
+    ${tile(fmtRate(left, g), days > 0 ? `to go in ${plural(days, 'day')}` : 'to go')}
+    ${need ? tile(short ? fmtRate(left, g) : fmtRate(need * 7, g), short ? 'needed by the date' : 'needed per week') : ''}
+    ${tile(pace == null ? '–' : fmtRate(pace * 7, g), 'your pace per week')}</div>
+    ${tips.map(t => `<p class="small">${t}</p>`).join('')}</div>`;
+}
+
+let goalPts = []; // screen positions of the open goal chart's points, for goalScrub
+function goalChart(g, st) {
+  const p = goalPace(g, st), pts = goalPoints(g), last = pts.at(-1), start = pts[0], now = asDate(today()).getTime();
+  const end = g.targetDate ? asDate(g.targetDate).getTime() : null, W = 340, L = 34, R = 332, T = 14, B = 150;
+  const x1 = Math.max(last.t, g.done ? 0 : now, end || 0, start.t + 7 * DAY);
+  const ys = [...pts.map(q => q.y), p.cur, p.target], pad = (Math.max(...ys) - Math.min(...ys)) * 0.12 || 1;
+  const lo = Math.min(...ys) - pad, hi = Math.max(...ys) + pad;
+  const X = t => +(L + (t - start.t) / (x1 - start.t) * (R - L)).toFixed(1), Y = v => +(B - (v - lo) / (hi - lo) * (B - T)).toFixed(1);
+  const raw = (hi - lo) / 5, mag = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].find(s => s * mag >= raw) * mag;
+  const ticks = [];
+  for (let k = Math.ceil(lo / step); k * step <= hi; k++) ticks.push(+(k * step).toFixed(6));
+  const dayLabel = t => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const endLabel = x1 === now ? 'Today' : dayLabel(x1), nx = X(now), proj = !g.done && p.left && p.pace != null && x1 > now;
+  goalPts = pts.map((q, i) => ({ x: X(q.t), y: Y(q.y), text: `<b>${fmtGoalNum(q.y, g)}</b> · ${i ? fmtDate(localIso(new Date(q.t)).slice(0, 10)) : 'start'}` }));
+  const key = (cls, label) => `<span><svg width="20" height="8" aria-hidden="true"><line class="${cls}" x1="1" x2="19" y1="4" y2="4"/></svg>${label}</span>`;
+  return `<div class="goal-chart"><div class="small" id="goalRead" aria-live="polite">${goalPts.at(-1).text}</div>
+    <svg viewBox="0 0 ${W} 170" role="img" aria-label="Progress chart: started at ${fmtGoalNum(g.start, g)}, now ${fmtGoalNum(p.cur, g)}, target ${fmtGoalNum(p.target, g)}" onpointerdown="goalScrub(event)" onpointermove="goalScrub(event)">
+    <defs><clipPath id="goalClip"><rect x="${L}" y="${T}" width="${R - L}" height="${B - T}"/></clipPath></defs>
+    ${ticks.map(v => `<line class="gc-grid" x1="${L}" x2="${R}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L - 5}" y="${Y(v) + 3.5}" text-anchor="end">${v.toLocaleString()}</text>`).join('')}
+    <line class="gc-target" x1="${L}" x2="${R}" y1="${Y(p.target)}" y2="${Y(p.target)}"/>
+    <text x="${L + 3}" y="${Y(p.target) - 5}" class="gc-name">Target ${fmtGoalNum(p.target, g)}</text>
+    ${!g.done && nx < R - 1 ? `<line class="gc-grid" x1="${nx}" x2="${nx}" y1="${T}" y2="${B}"/>${nx > L + 60 && nx < R - 60 ? `<text x="${nx}" y="165" text-anchor="middle">Today</text>` : ''}` : ''}
+    ${end > start.t ? `<line class="gc-plan" x1="${X(start.t)}" y1="${Y(start.y)}" x2="${X(end)}" y2="${Y(p.target)}"/>` : ''}
+    ${proj ? `<line class="gc-proj" clip-path="url(#goalClip)" x1="${nx}" y1="${Y(p.cur)}" x2="${R}" y2="${Y(p.cur + p.pace * (x1 - now) / DAY)}"/>` : ''}
+    <polyline class="gc-line" points="${goalPts.map(q => `${q.x},${q.y}`).join(' ')}"/>
+    <line id="goalCross" class="gc-cross" y1="${T}" y2="${B}" x1="-9" x2="-9"/>
+    <circle id="goalDot" class="gc-dot" r="4.5" cx="${goalPts.at(-1).x}" cy="${goalPts.at(-1).y}"/>
+    <text x="${L}" y="165">${dayLabel(start.t)}</text><text x="${R}" y="165" text-anchor="end">${endLabel}</text></svg>
+    <div class="gc-key muted small">${key('gc-line', 'You')}${end > start.t ? key('gc-plan', 'Plan') : ''}${proj ? key('gc-proj', 'At your pace') : ''}</div></div>`;
+}
+function goalScrub(e) { // touch or hover the chart to read the nearest point
+  const svg = e.currentTarget, x = (e.clientX - svg.getBoundingClientRect().left) / svg.clientWidth * 340;
+  const q = goalPts.reduce((a, b) => (Math.abs(b.x - x) <= Math.abs(a.x - x) ? b : a));
+  $('#goalRead').innerHTML = q.text;
+  $('#goalDot').setAttribute('cx', q.x); $('#goalDot').setAttribute('cy', q.y);
+  $('#goalCross').setAttribute('x1', q.x); $('#goalCross').setAttribute('x2', q.x);
+}
 function goalCard(g) {
   const st = goalStatus(g), last = lastCheckin(g);
-  const daysLeft = g.targetDate && !g.done ? Math.ceil((asDate(g.targetDate) - asDate(today())) / 864e5) : null;
+  const daysLeft = g.done ? null : goalDaysLeft(g), need = !g.done && goalMeasured(g) && daysLeft >= 7 ? goalPace(g, st).need : null;
   return `<a class="card" href="#/goal/${g.id}"><div class="spread"><h3 style="${g.done ? 'opacity:.6' : ''}">${icon('target')} ${esc(g.text)}</h3>
     <span class="badge ${st.cls}">${st.label}</span></div>
     ${goalProgressBar(g, st)}
-    <div class="w-meta">${daysLeft !== null ? `<span>${icon('clock')} ${daysLeft < 0 ? Math.abs(daysLeft) + ' days over' : daysLeft + ' days left'}</span>` : ''}
+    <div class="w-meta">${daysLeft !== null ? `<span>${icon('clock')} ${daysLeft < 0 ? Math.abs(daysLeft) + ' days over' : daysLeft + ' days left'}</span>` : ''}${need ? `<span>Needs ${fmtRate(need * 7, g)}/week</span>` : ''}
     <span>${last ? `Checked in ${ago(last.createdAt || last.date)}` : 'No check-ins'}</span>${checkinDue(g) ? '<span class="badge plan">Check-in due</span>' : ''}</div></a>`;
 }
 function goals() {
@@ -1262,12 +1365,12 @@ function goal(id) {
   if (id === 'new') return `${head('New goal')}<div class="card">${goalForm({ text: '' })}</div>`;
   const g = goalById(id);
   if (!g) return empty('target', 'Goal not found.');
-  const st = goalStatus(g), series = goalSeries(g), list = checkinsOf(g).reverse();
+  const st = goalStatus(g), list = checkinsOf(g).reverse();
   const isManual = g.track === 'manual';
   return `${head(esc(g.text), g.targetDate ? `Target date ${fmtDate(g.targetDate)}` : '', `<span class="badge ${st.cls}">${st.label}</span>`)}
-  ${st.progress != null ? `<div class="card">${goalProgressBar(g, st)}
-    ${st.expected != null && !g.done ? `<div class="hint">By now you'd be about ${Math.round(st.expected * 100)}% of the way (the line on the bar).</div>` : ''}
-    ${series.length > 1 ? `<div style="margin-top:10px">${lineChart(series, g.unit || '')}</div>` : ''}</div>` : ''}
+  ${goalMeasured(g) ? `<div class="card">${goalProgressBar(g, st)}
+    ${st.progress != null && st.expected != null && !g.done ? `<div class="hint">By now you'd be about ${Math.round(st.expected * 100)}% of the way (the line on the bar).</div>` : ''}
+    ${goalChart(g, st)}</div>${goalNeeds(g, st)}` : ''}
   ${st.progress === 1 && !g.done ? `<div class="card info-card"><span class="ic-wrap">${icon('trophy')}</span><div style="flex:1"><b>You've hit your target!</b></div>
     <button class="primary small" onclick="toggleGoal('${g.id}', true)">Mark achieved</button></div>` : ''}
   ${g.done ? '' : `<h2>Check in</h2>
@@ -1515,7 +1618,7 @@ function goBack() {
     const t = e.touches[0];
     // leave alone: dialogs open, multi-touch, sub-pages only, things that scroll sideways or take input
     if (e.touches.length > 1 || $('#dialog').open || !PARENT[location.hash.split('/')[1]]
-      || e.target.closest('.seg, .tabs, .heat, .gallery, .plates, input, select, textarea, video, iframe, [contenteditable]')) mode = 'none';
+      || e.target.closest('.seg, .tabs, .goal-chart, .heat, .gallery, .plates, input, select, textarea, video, iframe, [contenteditable]')) mode = 'none';
     [x0, y0, t0] = [t.clientX, t.clientY, Date.now()];
   }, { passive: true });
   document.addEventListener('touchmove', e => {
