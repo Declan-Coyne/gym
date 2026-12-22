@@ -1515,7 +1515,8 @@ document.addEventListener('dblclick', e => e.preventDefault()); // backup for th
 // background (the updater verifies the checksum before unpacking it) and queue it; it's installed the next time the
 // app is closed or switched away from. Offline the check just fails and the current version keeps running.
 // A version that fails to start (never calls notifyAppReady) is rolled back automatically.
-const UPDATES = 'https://raw.githubusercontent.com/Declan-Coyne/gym/updates/version.json';
+const UPDATES = ['https://api.github.com/repos/Declan-Coyne/gym/contents/version.json?ref=updates', // fresh within a minute, 60 checks an hour
+  'https://raw.githubusercontent.com/Declan-Coyne/gym/updates/version.json']; // fallback: can be 5 minutes behind
 const updater = () => window.Capacitor?.Plugins?.CapacitorUpdater;
 const BUILD = fetch('build.json', { cache: 'no-store' }).then(r => r.json()).catch(() => ({ version: 'dev' })); // written by CI
 let UPD = { state: 'idle' };
@@ -1525,12 +1526,14 @@ async function checkForUpdate(manual) {
   if (UPD.state === 'checking' || UPD.state === 'downloading') return;
   UPD = { state: 'checking' }; appInfo();
   try {
-    const r = await fetch(UPDATES + '?t=' + Date.now(), { cache: 'no-store' }); // query skips GitHub's 5-minute cache
+    const get = url => fetch(url, { cache: 'no-store', headers: { Accept: 'application/vnd.github.raw+json' } });
+    let r = await get(UPDATES[0]).catch(() => null);
+    if (!r?.ok) r = await get(UPDATES[1]);
     if (!r.ok) throw new Error(`GitHub answered ${r.status}`);
-    const latest = await r.json(), running = (await BUILD).version;
+    const latest = await r.json(), running = await BUILD;
     store.set('lastUpdateCheck', new Date().toISOString());
     const queued = await U.getNextBundle().catch(() => null);
-    if (latest.version === running) UPD = { state: 'latest' };
+    if (latest.version === running.version || new Date(latest.date) < new Date(running.date)) UPD = { state: 'latest' };
     else if (queued?.version === latest.version && queued.status === 'success') UPD = { state: 'ready', ...latest };
     else {
       if (!/^[0-9a-f]{64}$/.test(latest.checksum || '')) throw Object.assign(new Error('The update has no valid checksum, so it was not installed.'), { mine: true });
