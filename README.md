@@ -61,6 +61,10 @@ Bottom bar: **Home · Workouts · ＋ (quick actions) · Stats · More**. Theme:
   Progress bar with a marker for where you'd be by now, a status (on track / behind / off track / target reached), weekly check-ins
   with a rating and notes, and a "check-in due" reminder badge. A chart of your progress against the plan and where your pace leads,
   plus what it takes per week to hit the target date (next weight to lift, or rough daily calories for body weight). The AI planner sees status and recent check-in notes.
+- **Training summary**: Claude reviews every workout, measurement and goal from the last N days/weeks/months or any date range. Uses the API key,
+  or shares the same data to the Claude app. Both AI pages show exactly what is sent. Default model: Claude Sonnet.
+- **Apple Health**: through two shortcuts in Apple's Shortcuts app (set up under More → Apple Health). Direct HealthKit access needs an
+  entitlement that sideloading with a free Apple ID is reported to drop.
 - **AI plan**: built from time available, target muscles, recent workouts, goals and the gym's equipment.
 
 ## Layout

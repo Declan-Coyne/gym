@@ -149,7 +149,8 @@ const kg = v => { // a total (volume) in the default exercise unit
 };
 // ---------- settings & units ----------
 const DEFAULTS = { weightUnit: 'kg', bodyUnit: 'kg', lengthUnit: 'cm', rest: 90, restSound: true, vibrate: true, bar: 20, barLb: 45,
-  aiModel: 'claude-opus-5-5' };
+  aiModel: 'claude-sonnet-5-6' };
+const AI_MODELS = { 'claude-sonnet-5-6': 'Claude Sonnet 5.6', 'claude-opus-5-6': 'Claude Opus 5.6 (costs more)' };
 const pref = k => S.settings?.[k] ?? DEFAULTS[k];
 async function setPref(k, v) { S.settings = { ...S.settings, [k]: v }; await persist(); }
 const LB = 0.45359237;
@@ -457,6 +458,7 @@ function workout(id) {
     <label>Notes</label><textarea name="notes">${esc(w.notes)}</textarea>
     <div class="actions"><button class="primary">Save</button>
       ${w.completedAt ? `<button type="button" onclick="repeatWorkout('${wid}')">${icon('repeat')} Do again</button>
+        <button type="button" onclick="sendToHealth('${wid}')">${icon('heart')} ${w.healthSentAt ? 'Sent to Health' : 'Send to Health'}</button>
         <button type="button" onclick="uncomplete('${wid}')">Undo complete</button>`
         : `<button type="button" onclick="saveWorkout(null, '${wid}', 'live')">${icon('play')} ${w.startedAt ? 'Resume' : 'Start'}</button>
         <button type="button" onclick="saveWorkout(null, '${wid}', 'complete')">${icon('check')} Log as done</button>`}
@@ -842,6 +844,7 @@ function ai() {
     <label>Target muscles <span style="font-weight:400">(leave empty to let the AI choose)</span></label>${muscleChecks()}
     <label>Anything else?</label><textarea name="notes" placeholder="Sore lower back, want a finisher, short on time…"></textarea>
     <div class="actions"><button class="primary block" id="aibtn">${icon('sparkles')} Suggest workout</button></div></form>
+  ${sentData(...(c => [c, c.recentWorkouts])(planContext({ minutes: 60, muscles: [], notes: '', gymId: gym?.id })))}
   <div id="aiout">${lastSuggestion ? suggestionHtml(lastSuggestion) : ''}</div>`;
 }
 const SUGGESTION_SCHEMA = {
@@ -866,30 +869,63 @@ const SUGGESTION_SCHEMA = {
     },
   },
 };
-const SDK_URL = 'https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.8.0/+esm';
-async function suggest({ minutes, muscles, notes, gymId }) {
-  const apiKey = store.get('apiKey');
-  if (!apiKey) { keyDialog(); throw new Error('Add your Claude API key first (More → Claude API key).'); }
-  let Anthropic;
-  try { ({ default: Anthropic } = await import(SDK_URL)); } catch { throw new Error('Could not load the AI library. Are you online?'); }
-  const gym = gymById(gymId);
-  const context = {
+// ---------- what Claude is told (AI plan and summary) ----------
+const FEEL_WORDS = ['', '1 rough', '2', '3 ok', '4', '5 great'];
+const compact = o => JSON.stringify(o, (k, v) => (v === null || v === '' ? undefined : v)); // leave blanks out
+const dayOf = w => localIso(new Date(w.completedAt)).slice(0, 10);
+const aiWorkout = w => ({ date: dayOf(w), name: w.name, minutes: w.durationMin || null, feel: FEEL_WORDS[w.feel] || null, gym: gymOfWorkout(w)?.name, notes: w.notes,
+  exercises: (w.items || []).map(i => ({ name: act(i.activityId)?.name || 'Deleted exercise', muscles: act(i.activityId)?.muscles, setsDone: setsOf(i), reps: i.reps,
+    weight: num(i.weight) ? `${num(i.weight)} ${unitOf(i)}` : null, notes: i.notes })) });
+const aiGoals = () => S.goals.filter(g => !g.done).map(g => {
+  const st = goalStatus(g), p = goalMeasured(g) ? goalPace(g, st) : null;
+  return { goal: g.text, targetDate: g.targetDate || null, status: st.label,
+    ...(p ? { start: num(g.start), current: p.cur, target: p.target, unit: g.unit, neededPerWeek: p.need ? +(p.need * 7).toFixed(2) : null, pacePerWeek: p.pace != null ? +(p.pace * 7).toFixed(2) : null } : {}),
+    recentCheckins: checkinsOf(g).slice(-3).map(c => ({ date: c.date, feeling: c.rating ? RATING[c.rating][1] : null, value: c.value, note: c.note })) };
+});
+const aiMeasurements = (from, to) => [...weights(), ...S.measurements.filter(m => !isWeight(m))].filter(m => m.date >= from && m.date <= to)
+  .sort((a, b) => a.date.localeCompare(b.date)).map(m => `${m.date} ${m.type} ${m.value} ${m.unit}`.trim());
+const daysBack = n => localIso(addDays(new Date(), -n)).slice(0, 10);
+function planContext({ minutes, muscles, notes, gymId }) {
+  const gym = gymById(gymId), last = {};
+  for (const w of completed()) for (const i of w.items || []) for (const m of act(i.activityId)?.muscles || []) last[m] ??= dayOf(w);
+  return {
     today: today(),
     gym: gym ? { name: gym.name, equipmentAvailable: ['Bodyweight', ...(gym.equipment || [])] } : null,
-    minutesAvailable: minutes || 60,
-    targetMuscles: muscles,
-    extraNotes: notes.slice(0, 2000),
-    goals: S.goals.filter(g => !g.done).map(g => {
-      const st = goalStatus(g), recent = checkinsOf(g).slice(-3);
-      return { goal: g.text, targetDate: g.targetDate || null, status: st.label,
-        ...(st.progress != null ? { start: g.start, current: st.cur, target: g.target, unit: g.unit, progressPct: Math.round(st.progress * 100) } : {}),
-        recentCheckins: recent.map(c => ({ date: c.date, feeling: c.rating ? RATING[c.rating][1] : null, value: c.value || null, note: c.note || null })) };
+    minutesAvailable: minutes || 60, targetMuscles: muscles, extraNotes: notes.slice(0, 2000),
+    goals: aiGoals(),
+    recentWorkouts: completed().slice(0, 12).map(aiWorkout),
+    muscleLastTrained: last,
+    bodyAndHealth: aiMeasurements(daysBack(14), today()),
+    library: S.activities.map(a => {
+      const h = historyFor(a.id), u = actUnit(a.id), top = Math.max(0, ...h.map(x => x.weight));
+      return { id: a.id, name: a.name, muscles: a.muscles, equipment: a.equipment || [], weightUnit: u, timesDone: h.length,
+        lastTime: h[0] ? `${localIso(new Date(h[0].date)).slice(0, 10)}: ${h[0].sets} x ${h[0].reps}${h[0].weight ? ` @ ${h[0].weight} ${u}` : ''}` : null, heaviest: top ? `${top} ${u}` : null };
     }),
-    recentWorkouts: [...completed()].sort((a, b) => b.completedAt.localeCompare(a.completedAt)).slice(0, 8)
-      .map(w => ({ completed: w.completedAt, name: w.name, feel: w.feel || null, items: (w.items || []).map(i => ({
-        name: act(i.activityId)?.name, muscles: act(i.activityId)?.muscles, sets: i.sets, reps: i.reps, weight: i.weight, unit: unitOf(i) })) })),
-    library: S.activities.map(a => ({ id: a.id, name: a.name, muscles: a.muscles, equipment: a.equipment || [], weightUnit: actUnit(a.id) })),
   };
+}
+function summaryContext(from, to) { // everything logged between two dates (inclusive), oldest first, with totals worked out here
+  const list = completed().filter(w => dayOf(w) >= from && dayOf(w) <= to).reverse(), sets = {}, ids = new Set();
+  for (const w of list) for (const i of w.items || []) { ids.add(i.activityId); for (const m of act(i.activityId)?.muscles || []) sets[m] = (sets[m] || 0) + setsOf(i); }
+  return {
+    from, to, today: today(),
+    totals: { workouts: list.length, minutes: list.reduce((t, w) => t + (w.durationMin || 0), 0), volumeLifted: `${Math.round(list.reduce((t, w) => t + volume(w), 0))} ${pref('weightUnit')}`, setsPerMuscle: sets },
+    exerciseProgress: [...ids].filter(act).map(id => {
+      const h = historyFor(id).filter(x => { const d = localIso(new Date(x.date)).slice(0, 10); return x.weight && d >= from && d <= to; });
+      return h.length ? { name: act(id).name, sessions: h.length, first: h.at(-1).weight, latest: h[0].weight, heaviest: Math.max(...h.map(x => x.weight)), unit: actUnit(id) } : null;
+    }).filter(Boolean),
+    workouts: list.map(aiWorkout), bodyAndHealth: aiMeasurements(from, to), goals: aiGoals(),
+  };
+}
+const countOf = (n, w) => `<b>${n}</b> ${w}${n === 1 ? '' : 's'}`;
+const sentData = (c, list) => `<details class="card"><summary class="small">Claude gets ${countOf(list.length, 'workout')}, ${countOf(c.goals.length, 'goal')}, ${countOf(c.bodyAndHealth.length, 'body or health entry').replace('entrys', 'entries')}${c.library ? ` and ${countOf(c.library.length, 'exercise')}` : ''}</summary>
+  <pre class="sent">${esc(JSON.stringify(JSON.parse(compact(c)), null, 1))}</pre></details>`;
+
+const SDK_URL = 'https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.8.0/+esm';
+async function askClaude(system, context, schema) { // one question, one JSON answer matching the schema
+  const apiKey = store.get('apiKey');
+  if (!apiKey) { keyDialog(); throw new Error('Add your Claude API key first (More → Settings).'); }
+  let Anthropic;
+  try { ({ default: Anthropic } = await import(SDK_URL)); } catch { throw new Error('Could not load the AI library. Are you online?'); }
   const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true }); // key is the user's own, stored only on their phone
   let msg;
   try {
@@ -898,27 +934,162 @@ async function suggest({ minutes, muscles, notes, gymId }) {
       max_tokens: 16000,
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      output_config: { effort: 'medium', format: { type: 'json_schema', schema: SUGGESTION_SCHEMA } },
-      system: 'You are an experienced strength and conditioning coach planning one gym session for your client. '
-        + 'Fit the session inside minutesAvailable including warm-up and rest. Prioritise targetMuscles if given; otherwise '
-        + 'pick muscles that recent workouts have not trained in the last ~48 hours. Serve the client\'s goals, giving most weight to goals that are behind or off track, and take their check-in notes into account. '
-        + 'Prefer activities from their library (use its id); add a new activity with activityId "" only when needed. '
-        + 'Base weight suggestions on their recent weights, in each exercise\'s weightUnit (kg or lb). Each recent workout has feel from 1 (rough) to 5 (great): '
-        + 'if recent sessions felt rough, ease off volume; if they felt great, progress. '
-        + 'If gym.equipmentAvailable is given, only pick exercises whose equipment is all in that list (an empty equipment list '
-        + 'means unknown, treat as available); new exercises must also only need that equipment, using the same equipment names. '
-        + 'Keep rationale to 2-3 sentences.',
-      messages: [{ role: 'user', content: JSON.stringify(context) }],
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema } },
+      system,
+      messages: [{ role: 'user', content: compact(context) }],
     });
   } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError) throw new Error('Your Claude API key was rejected. Check it under More → Claude API key.');
+    if (e instanceof Anthropic.AuthenticationError) throw new Error('Your Claude API key was rejected. Check it under More → Settings.');
     if (e instanceof Anthropic.PermissionDeniedError) throw new Error('This API key is not allowed to use the model. Check your Anthropic Console.');
     if (e instanceof Anthropic.RateLimitError) throw new Error('Too many requests, or your credit has run out. Try again shortly.');
     if (e instanceof Anthropic.APIConnectionError) throw new Error('Could not reach Claude. Are you online?');
     throw e;
   }
   if (msg.stop_reason === 'refusal') throw new Error('The AI declined this request.');
+  if (msg.stop_reason !== 'end_turn') throw new Error('The AI\'s answer came back incomplete. Try again.');
   return JSON.parse(msg.content.find(b => b.type === 'text').text);
+}
+const suggest = opts => askClaude('You are an experienced strength and conditioning coach planning one gym session for your client. The user message is their real training log as JSON. '
+  + 'Fit the session inside minutesAvailable including warm-up and rest. Prioritise targetMuscles if given; otherwise '
+  + 'pick muscles that muscleLastTrained shows have not been trained in the last ~48 hours. Serve the client\'s goals, giving most weight to goals that are behind or off track, and take their check-in notes into account. '
+  + 'Prefer activities from their library (use its id); add a new activity with activityId "" only when needed. '
+  + 'Base weight suggestions on lastTime and heaviest in the library and on recentWorkouts, in each exercise\'s weightUnit (kg or lb). If an exercise has no history, say to start light instead of guessing a number. Each recent workout has feel from 1 (rough) to 5 (great): '
+  + 'if recent sessions felt rough, ease off volume; if they felt great, progress. '
+  + 'If gym.equipmentAvailable is given, only pick exercises whose equipment is all in that list (an empty equipment list '
+  + 'means unknown, treat as available); new exercises must also only need that equipment, using the same equipment names. '
+  + 'Keep rationale to 2-3 sentences and name the specific recent sessions, weights or goals from the log that shaped the plan. If there are no recent workouts, say so.',
+planContext(opts), SUGGESTION_SCHEMA);
+
+// ---------- AI summary of a date range ----------
+let sum = { n: 4, unit: 7, relative: true, focus: '', busy: false, error: '' };
+const SUMMARY_PROMPT = 'You are an experienced strength and conditioning coach reviewing your client\'s training log for one period. The log is JSON: totals and exerciseProgress are already worked out, so use those numbers and do not re-add them. '
+  + 'Write to the client as "you", in plain words. Only state what the log shows, with specific numbers and dates; if there is little data, say so. Cover consistency, strength progress, balance between muscles, how sessions felt, body weight or health changes, and progress towards goals, skipping anything not logged.';
+const strings = { type: 'array', items: { type: 'string' } };
+const SUMMARY_SCHEMA = { type: 'object', additionalProperties: false, required: ['headline', 'overview', 'wins', 'watch', 'next'],
+  properties: { headline: { type: 'string', description: 'one short sentence' }, overview: { type: 'string', description: '3-5 sentences' },
+    wins: { ...strings, description: 'up to 5 things that went well' }, watch: { ...strings, description: 'up to 4 things to watch or that were neglected' }, next: { ...strings, description: '2-4 concrete next steps' } } };
+function summary() {
+  if (sum.relative) Object.assign(sum, { from: daysBack(sum.n * sum.unit), to: today() }); // stays current if the app is open past midnight
+  const c = summaryContext(sum.from, sum.to), s = S.lastSummary, n = c.workouts.length;
+  const list = (title, items) => (items.length ? `<h3 style="margin-top:14px">${title}</h3><ul>${items.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '');
+  return `${head('Training summary', 'Claude looks at everything you logged in a period and tells you how it went.')}
+  <form class="card" onsubmit="runSummary(event)">
+    <label style="margin-top:0">The last</label><div class="row"><input style="width:90px" type="number" min="1" max="999" inputmode="numeric" value="${sum.n}" onchange="setSummary({ n: Math.max(1, +this.value || 1) }, true)" aria-label="How many">
+      <select class="grow" onchange="setSummary({ unit: +this.value }, true)" aria-label="Days, weeks or months">${[[1, 'days'], [7, 'weeks'], [30, 'months']].map(([v, l]) => `<option value="${v}" ${sum.unit === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+    <div class="row"><div class="grow"><label>From</label><input type="date" required value="${sum.from}" max="${sum.to}" onchange="this.value && setSummary({ from: this.value })"></div>
+      <div class="grow"><label>To</label><input type="date" required value="${sum.to}" min="${sum.from}" onchange="this.value && setSummary({ to: this.value })"></div></div>
+    <label>Anything to focus on? <span style="font-weight:400">(optional)</span></label><textarea onchange="sum.focus = this.value" placeholder="Is my bench stalling? Am I skipping legs?">${esc(sum.focus)}</textarea>
+    <div class="actions"><button class="primary block" ${sum.busy || !n ? 'disabled' : ''}>${icon('sparkles')} ${sum.busy ? 'Reading your workouts… (can take a minute)' : 'Summarise'}</button></div>
+    ${n ? '' : '<p class="hint">No finished workouts between these dates.</p>'}
+    ${sum.error ? `<p class="error">${esc(sum.error)}</p>` : ''}</form>
+  ${n ? `<div class="card"><b>Or use the Claude app</b><p class="hint" style="margin:4px 0 10px">Sends the same data to the Claude app, so it uses your Claude plan and no API key.</p>
+    <div class="actions" style="margin:0"><button onclick="shareSummary()">${icon('sparkles')} Share to Claude</button><button onclick="copySummary()">Copy</button></div></div>` : ''}
+  ${sentData(c, c.workouts)}
+  ${s ? `<h2>${fmtDate(s.from)} to ${fmtDate(s.to)}</h2><div class="card summary"><h3>${esc(s.headline)}</h3><p>${esc(s.overview)}</p>
+    ${list('Going well', s.wins)}${list('Watch out for', s.watch)}${list('Next steps', s.next)}<p class="hint">Written ${ago(s.at)} from ${plural(s.count, 'workout')}. AI can get things wrong.</p></div>` : ''}`;
+}
+function setSummary(change, relative = false) {
+  Object.assign(sum, change, { relative });
+  if (sum.from > sum.to) [sum.from, sum.to] = [sum.to, sum.from];
+  render();
+}
+async function runSummary(e) {
+  e.preventDefault();
+  if (sum.busy) return;
+  const { from, to, focus } = sum, c = { ...summaryContext(from, to), focus };
+  Object.assign(sum, { busy: true, error: '' }); render();
+  try {
+    const s = await askClaude(SUMMARY_PROMPT + ' If focus is given, answer it first.', c, SUMMARY_SCHEMA);
+    S.lastSummary = { ...s, from, to, count: c.workouts.length, at: new Date().toISOString() };
+    await persist();
+  } catch (err) { sum.error = err.message; }
+  sum.busy = false;
+  if (location.hash === '#/summary') render(); else toast(sum.error || 'Your training summary is ready', !!sum.error);
+}
+const summaryText = () => `${SUMMARY_PROMPT}${sum.focus ? `\n\nAnswer this first: ${sum.focus}` : ''}\n\nMy training log:\n${compact(summaryContext(sum.from, sum.to))}`;
+async function copySummary() {
+  try { await navigator.clipboard.writeText(summaryText()); toast('Copied. Paste it into Claude.'); } catch { toast('Could not copy. Use Share instead.', true); }
+}
+async function shareSummary() {
+  const text = summaryText(), Share = window.Capacitor?.Plugins?.Share;
+  if (Share) return Share.share({ text }).catch(() => {}); // rejects when the sheet is closed
+  if (navigator.share) return navigator.share({ text }).catch(() => {});
+  copySummary();
+}
+
+// ---------- Apple Health, through Apple's Shortcuts app ----------
+// Direct HealthKit access needs an entitlement that sideloading with a free Apple ID drops, so two shortcuts the user makes do the
+// reading and writing. We open them by URL; the import one leaves "Type|date|value|unit" lines on the clipboard.
+const HEALTH_OUT = 'myGym to Health', HEALTH_IN = 'Health to myGym';
+const runShortcut = (name, text) => { location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(name)}${text ? `&input=text&text=${encodeURIComponent(text)}` : ''}`; };
+async function sendToHealth(id) {
+  const w = getW(id), min = w.durationMin || 60;
+  if (w.healthSentAt && !confirm('You already sent this workout. Sending it again adds a second copy to Apple Health. Continue?')) return;
+  await saveItem('workouts', { ...w, healthSentAt: new Date().toISOString() });
+  render();
+  runShortcut(HEALTH_OUT, JSON.stringify({ name: w.name, start: localIso(new Date(new Date(w.completedAt) - min * 6e4)).slice(0, 16).replace('T', ' '), minutes: min }));
+}
+function parseHealth(text) { // -> { list: one entry per type and day, bad: number of lines not understood }
+  const days = new Map();
+  let bad = 0;
+  for (const line of text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)) {
+    const [type, when = '', val = '', unit = ''] = line.split('|').map(x => x.trim());
+    const d = /^\d{4}-\d\d-\d\d/.test(when) ? when.slice(0, 10) : /[a-z]{3}/i.test(when) ? new Date(when.replace(/\bat\b/i, '').replace(/[\u202f\u00a0]/g, ' ')) : NaN; // never guess 03/04/2026
+    const date = typeof d === 'string' ? d : isNaN(d) ? '' : localIso(d).slice(0, 10);
+    const value = parseFloat(val.replace(/,(?=\d{3}\b)/g, '').replace(',', '.'));
+    if (!type || !date || isNaN(value)) { bad++; continue; }
+    const key = type.toLowerCase() + date, old = days.get(key), adds = /step|energy|calor|distance|sleep/i.test(type); // these come in pieces through the day
+    let u = /^(lbs?|pounds?)$/i.test(unit) ? 'lb' : unit;
+    if (isWeight({ type }) && !/^(kg|lb)$/i.test(u)) u = pref('bodyUnit');
+    days.set(key, { date, type, value: Math.round((adds && old ? old.value + value : value) * 100) / 100, unit: u });
+  }
+  return { list: [...days.values()], bad };
+}
+async function importHealth(text) {
+  const { list, bad } = parseHealth(text), same = (a, b) => a.date === b.date && a.type.toLowerCase() === b.type.toLowerCase();
+  if (!list.length) return toast('No Health data found in that text', true);
+  let n = 0;
+  for (const m of list) {
+    const old = S.measurements.find(x => same(x, m));
+    if (old && old.source !== 'apple-health') continue; // what you typed in yourself wins
+    if (old) Object.assign(old, m); else S.measurements.push({ ...m, id: crypto.randomUUID(), createdAt: new Date().toISOString(), source: 'apple-health' });
+    n++;
+  }
+  await persist();
+  toast(`${plural(n, 'day')} of data imported${bad ? `, ${plural(bad, 'line')} skipped` : ''}`);
+  render();
+}
+async function pasteHealth() {
+  let text = '';
+  try { text = await navigator.clipboard.readText(); } catch {}
+  text ? importHealth(text) : (toast('Paste into the box, then tap Import', true), $('#hpaste').focus());
+}
+function health() {
+  const last = completed()[0], n = S.measurements.filter(m => m.source === 'apple-health').length;
+  const steps = list => `<ol class="steps">${list.map(x => `<li>${x}</li>`).join('')}</ol>`;
+  return `${head('Apple Health', 'Connected through Apple\'s Shortcuts app. Set up each shortcut once.')}
+  <h2>Send workouts to Health</h2><div class="card">
+    ${last ? `<div class="spread"><div><b>${esc(last.name)}</b><div class="hint" style="margin:0">${fmtDate(dayOf(last))}${last.healthSentAt ? ' · sent' : ''}</div></div><button class="small primary" onclick="sendToHealth('${last.id}')">${icon('heart')} Send</button></div>
+      <p class="hint">Older workouts have the same button on their own page.</p>` : '<p class="hint">Finish a workout first, then send it from here or from its page.</p>'}
+    <details><summary><b>Set up (once)</b></summary>${steps([
+      `In the Shortcuts app, tap + and name the shortcut exactly <b>${HEALTH_OUT}</b>.`,
+      'Add <b>Get Dictionary from Input</b> and choose Shortcut Input.',
+      'Add <b>Get Dictionary Value</b>: get the value for <b>start</b>.',
+      'Add <b>Get Dictionary Value</b> again: value for <b>minutes</b>, in the Dictionary from step 2.',
+      'Add <b>Log Workout</b>. Pick Traditional Strength Training, set the duration to the <b>minutes</b> value and the date to the <b>start</b> value.',
+      'Send a workout from here and allow Health access when asked. Check in the Health app that the time and length are right.'])}</details></div>
+  <h2>Bring Health data in</h2><div class="card">
+    <p class="hint" style="margin-top:0">Weight, steps, resting heart rate, sleep and so on. It shows under Stats and is used by the AI plan and summary.${n ? ` ${plural(n, 'entry').replace('entrys', 'entries')} imported so far.` : ''}</p>
+    <div class="actions"><button onclick="runShortcut(HEALTH_IN)">${icon('heart')} 1. Get data</button><button class="primary" onclick="pasteHealth()">2. Paste and import</button></div>
+    <textarea id="hpaste" placeholder="Or paste here: Weight|2026-12-23|82.4|kg" aria-label="Health data"></textarea><button class="small" onclick="importHealth($('#hpaste').value)">Import</button>
+    <details style="margin-top:10px"><summary><b>Set up (once)</b></summary>${steps([
+      `In the Shortcuts app, tap + and name the shortcut exactly <b>${HEALTH_IN}</b>.`,
+      'Add <b>Find Health Samples</b>. Set Type to Weight and Start Date to the last 30 days.',
+      'Add <b>Repeat with Each</b>, using the Health Samples.',
+      'Inside the repeat, add a <b>Text</b> action: <b>Weight|Start Date|Value|Unit</b>. Type the word Weight and the | signs; for the other three insert Repeat Item and tap it to choose that detail. Set the date format to ISO 8601.',
+      'Still inside, add <b>Add to Variable</b> and call it <b>out</b>.',
+      'After End Repeat, add <b>Copy to Clipboard</b> with the variable <b>out</b>.',
+      'For steps or other data, repeat steps 2 to 5 above the last action with that Type and name. For steps, also set Group By to Day.'])}</details></div>`;
 }
 function keyDialog() {
   openDialog(`<h2 style="margin-top:0">Claude API key</h2>
@@ -1441,6 +1612,8 @@ function more() {
     ${row('#/gyms', 'pin', 'Gyms', gym ? esc(gym.name) : 'Add one')}
     ${row('#/goals', 'target', 'Goals', (S.goals.some(checkinDue) ? '<span class="badge plan">Check-in due</span> ' : '') + S.goals.filter(g => !g.done).length + ' open')}
     ${row('#/ai', 'sparkles', 'AI workout plan')}
+    ${row('#/summary', 'trend', 'Training summary')}
+    ${row('#/health', 'heart', 'Apple Health')}
     <button onclick="plateDialog()"><span class="lead">${icon('disc')}</span>Plate calculator<span class="trail">${icon('right')}</span></button></div>
   <div class="list">${row('#/settings', 'gear', 'Settings', UPD.state === 'ready' ? '<span class="badge plan">Update ready</span>' : '')}</div>`;
 }
@@ -1465,9 +1638,9 @@ function settings() {
     ${line('Default bar (lb)', `<select style="width:auto" onchange="setPref('barLb', +this.value)">${BARS.lb.map(x => `<option ${pref('barLb') === x ? 'selected' : ''}>${x}</option>`).join('')}</select>`)}</div>
   <h2>Appearance</h2>
   <div class="tabs">${Object.entries(THEMES).map(([k, [ic, label]]) => `<a href="javascript:void 0" class="${theme === k ? 'on' : ''}" onclick="setTheme('${k}'); render()">${icon(ic)} ${label}</a>`).join('')}</div>
-  <h2>AI planner</h2><div class="list">
+  <h2>AI</h2><div class="list">
     <button onclick="keyDialog()"><span class="lead">${icon('key')}</span>Claude API key<span class="trail">${store.get('apiKey') ? 'Saved' : 'Not set'}${icon('right')}</span></button></div>
-  <div class="card">${line('Model', `<select style="width:auto" onchange="setPref('aiModel', this.value)">${[['claude-opus-5-5', 'Claude Opus 5.5 (best)'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5 (cheaper)']]
+  <div class="card">${line('Model', `<select style="width:auto" onchange="setPref('aiModel', this.value)">${Object.entries(AI_MODELS)
     .map(([v, l]) => `<option value="${v}" ${pref('aiModel') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}</div>
   <h2>Your data</h2><div class="list">
     <button onclick="exportData()"><span class="lead">${icon('download')}</span>Back up data<span class="trail">JSON</span></button>
@@ -1487,9 +1660,9 @@ async function eraseAll() {
 }
 
 // ---------- shell ----------
-const routes = { home, workouts, workout, live, activities, activity, gyms, gym, ai, progress, insights, goals, goal, more, settings, stats: progress };
+const routes = { home, workouts, workout, live, activities, activity, gyms, gym, ai, progress, insights, goals, goal, more, settings, summary, health, stats: progress };
 const TAB_OF = { workout: 'workouts', live: 'workouts', progress: 'stats', insights: 'stats', activities: 'more', activity: 'more',
-  gyms: 'more', gym: 'more', goals: 'more', goal: 'more', ai: 'more', settings: 'more' };
+  gyms: 'more', gym: 'more', goals: 'more', goal: 'more', ai: 'more', settings: 'more', summary: 'more', health: 'more' };
 function render() {
   const [, name = 'home', id] = location.hash.split('/');
   const tab = TAB_OF[name] || name;
@@ -1507,6 +1680,10 @@ function render() {
   goalFormSync();
   keepAwake(name === 'live');
   tick();
+}
+{ // parseHealth self-check: dates, commas, units, adding up steps, ambiguous dates refused
+  const t = parseHealth('Weight|2026-12-01T07:00:00+08:00|82,4|kg\nSteps|2026-12-01|4,000|count\nSteps|2026-12-01|1500|count\nWeight|03/04/2026|80|kg\nWeight|2 Dec 2026 at 7:00 am|180|lbs');
+  console.assert(t.bad === 1 && t.list[0].value === 82.4 && t.list[0].date === '2026-12-01' && t.list[1].value === 5500 && t.list[2].date === '2026-12-02' && t.list[2].unit === 'lb', 'parseHealth', t);
 }
 document.addEventListener('dblclick', e => e.preventDefault()); // backup for the viewport tag: no double-tap zoom on iOS
 // ---------- in-app updates (iPhone app only) ----------
@@ -1577,6 +1754,7 @@ function normalize(data) {
   const d = data || {};
   for (const c of COLLECTIONS) d[c] ||= [];
   d.settings ||= {};
+  if (!AI_MODELS[d.settings.aiModel]) delete d.settings.aiModel; // a model we no longer offer: back to the default
   if (!d.settings.unitsV1) { // before per-exercise units existed every weight was kg
     for (const w of d.workouts) for (const i of w.items || []) i.unit ||= 'kg';
     d.settings.unitsV1 = true;
@@ -1603,7 +1781,7 @@ window.onhashchange = () => { navigated = true; render(); };
 
 // ---------- swipe right to go back (sub-pages only; the main tabs have nothing to go back to) ----------
 const PARENT = { workout: 'workouts', live: 'workouts', activity: 'activities', activities: 'more', gym: 'gyms', gyms: 'more',
-  goals: 'more', goal: 'goals', ai: 'more', settings: 'more', insights: 'stats' };
+  goals: 'more', goal: 'goals', ai: 'more', settings: 'more', summary: 'more', health: 'more', insights: 'stats' };
 function goBack() {
   const parent = PARENT[location.hash.split('/')[1]];
   if (!parent) return false;
